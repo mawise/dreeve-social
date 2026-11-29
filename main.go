@@ -25,6 +25,9 @@ import (
 	"strings"
 	"time"
 
+	xdraw "golang.org/x/image/draw"
+	"golang.org/x/image/math/f64"
+	"golang.org/x/image/webp"
 	_ "modernc.org/sqlite"
 )
 
@@ -73,6 +76,7 @@ type DreeveActivity struct {
 	Name            string  `json:"name"`
 	SportType       string  `json:"sportType"`
 	WorldType       string  `json:"worldType"`
+	DeviceName      string  `json:"deviceName"`
 	StartDateLocal  string  `json:"startDateLocal"`
 	HasGPX          bool    `json:"hasGpx"`
 	EncodedPolyline *string `json:"encodedPolyline"`
@@ -94,6 +98,7 @@ type StoredActivity struct {
 	ID              string
 	Name            string
 	SportType       string
+	DeviceName      string
 	StartDateLocal  string
 	LocationStr     string
 	DistanceM       float64
@@ -116,6 +121,64 @@ type Subscriber struct {
 type LatLon struct {
 	Lat float64
 	Lon float64
+}
+
+// zwiftMapSpec defines a Zwift world overlay image and its NW/SE geographic bounds,
+// mirrored from Dreeve's src/Domain/Zwift/ZwiftMap.php.
+type zwiftMapSpec struct {
+	Name  string
+	NWLat float64
+	NWLon float64
+	SELat float64
+	SELon float64
+}
+
+func (m zwiftMapSpec) contains(pt LatLon) bool {
+	return pt.Lat <= m.NWLat && pt.Lat >= m.SELat && pt.Lon >= m.NWLon && pt.Lon <= m.SELon
+}
+
+func (m zwiftMapSpec) overlayPath() string {
+	return "/assets/images/maps/zwift-" + m.Name + ".webp"
+}
+
+var zwiftMaps = []zwiftMapSpec{
+	{Name: "bologna", NWLat: 44.5308037, NWLon: 11.26261748, SELat: 44.45463821, SELon: 11.36991729102076},
+	{Name: "crit-city", NWLat: -10.3657, NWLon: 165.7824, SELat: -10.4038, SELon: 165.8207},
+	{Name: "france", NWLat: -21.64155, NWLon: 166.1384, SELat: -21.7564, SELon: 166.26125},
+	{Name: "innsbruck", NWLat: 47.2947, NWLon: 11.3501, SELat: 47.2055, SELon: 11.4822},
+	{Name: "london", NWLat: 51.5362, NWLon: -0.1776, SELat: 51.4601, SELon: -0.0555},
+	{Name: "makuri-islands", NWLat: -10.7375, NWLon: 165.7828, SELat: -10.831, SELon: 165.8772},
+	{Name: "new-york", NWLat: 40.81725, NWLon: -74.0227, SELat: 40.6385, SELon: -73.9222},
+	{Name: "paris", NWLat: 48.9058, NWLon: 2.2561, SELat: 48.82945, SELon: 2.3722},
+	{Name: "richmond", NWLat: 37.5774, NWLon: -77.48954, SELat: 37.5014, SELon: -77.394},
+	{Name: "scotland", NWLat: 55.675959999999996, NWLon: -5.28053, SELat: 55.6185, SELon: -5.17753},
+	{Name: "watopia", NWLat: -11.626, NWLon: 166.87747, SELat: -11.74087, SELon: 167.03255},
+	{Name: "yorkshire", NWLat: 54.0254, NWLon: -1.6320, SELat: 53.9491, SELon: -1.5022},
+}
+
+func isZwiftActivity(deviceName string) bool {
+	return strings.EqualFold(strings.TrimSpace(deviceName), "Zwift")
+}
+
+func findZwiftMapForPoints(pts []LatLon) (zwiftMapSpec, bool) {
+	if len(pts) == 0 {
+		return zwiftMapSpec{}, false
+	}
+	// Primary check: match starting coordinate (same as ZwiftMap::forStartingCoordinate)
+	for _, m := range zwiftMaps {
+		if m.contains(pts[0]) {
+			return m, true
+		}
+	}
+	// Fallback: check remaining points in case the track starts slightly outside the box
+	for _, pt := range pts[1:] {
+		for _, m := range zwiftMaps {
+			if m.contains(pt) {
+				return m, true
+			}
+		}
+	}
+	return zwiftMapSpec{}, false
 }
 
 func loadConfig() Config {
@@ -224,6 +287,7 @@ func initDB(path string) (*sql.DB, error) {
 		id TEXT PRIMARY KEY,
 		name TEXT NOT NULL,
 		sport_type TEXT NOT NULL,
+		device_name TEXT NOT NULL DEFAULT '',
 		start_date_local TEXT NOT NULL,
 		location_str TEXT NOT NULL,
 		distance_m REAL NOT NULL DEFAULT 0,
@@ -245,6 +309,12 @@ func initDB(path string) (*sql.DB, error) {
 		PRIMARY KEY (z, x, y)
 	);
 
+	CREATE TABLE IF NOT EXISTS zwift_map_cache (
+		map_name TEXT PRIMARY KEY,
+		image_data BLOB NOT NULL,
+		fetched_at DATETIME NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS kudos (
 		activity_id TEXT NOT NULL,
 		subscriber_id TEXT NOT NULL,
@@ -262,9 +332,10 @@ func initDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 
-	// Safe migrations for existing databases created before map & multi-photo support
+	// Safe migrations for existing databases created before map, multi-photo, and device support
 	_, _ = db.Exec(`ALTER TABLE activities ADD COLUMN image_urls_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = db.Exec(`ALTER TABLE activities ADD COLUMN encoded_polyline TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE activities ADD COLUMN device_name TEXT NOT NULL DEFAULT ''`)
 
 	return db, nil
 }
@@ -456,7 +527,14 @@ func (a *App) pollDreeve() {
 
 	for i := len(activities) - 1; i >= 0; i-- {
 		act := activities[i]
-		if act.ID == "" || a.activityExists(act.ID) {
+		if act.ID == "" {
+			continue
+		}
+		if a.activityExists(act.ID) {
+			// Backfill device_name for historical activities stored before device support
+			if dn := strings.TrimSpace(act.DeviceName); dn != "" {
+				_, _ = a.db.Exec(`UPDATE activities SET device_name = ? WHERE id = ? AND device_name = ''`, dn, act.ID)
+			}
 			continue
 		}
 
@@ -497,9 +575,9 @@ func (a *App) pollDreeve() {
 			continue
 		}
 
-		// Pre-warm OSM tile cache for the new workout before sending emails
+		// Pre-warm OSM tile & Zwift map cache for the new workout before sending emails
 		if stored.EncodedPolyline != "" {
-			_, _ = a.renderMapForPolyline(stored.EncodedPolyline)
+			_, _ = a.renderMapForPolyline(stored.EncodedPolyline, isZwiftActivity(stored.DeviceName))
 		}
 
 		log.Printf("new activity detected: %s (%s)", stored.Name, stored.ID)
@@ -636,6 +714,7 @@ func toStoredActivity(act DreeveActivity, poly string) StoredActivity {
 		ID:              act.ID,
 		Name:            act.Name,
 		SportType:       act.SportType,
+		DeviceName:      strings.TrimSpace(act.DeviceName),
 		StartDateLocal:  act.StartDateLocal,
 		LocationStr:     strings.Join(locParts, ", "),
 		DistanceM:       act.DistanceMeters,
@@ -668,23 +747,24 @@ func (a *App) saveActivity(act StoredActivity) error {
 	imgsJSON, _ := json.Marshal(act.ImageURLs)
 	_, err := a.db.Exec(`
 		INSERT INTO activities (
-			id, name, sport_type, start_date_local, location_str,
+			id, name, sport_type, device_name, start_date_local, location_str,
 			distance_m, moving_time_s, elevation_m, image_url, image_urls_json,
 			encoded_polyline, digest_sent, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, act.ID, act.Name, act.SportType, act.StartDateLocal, act.LocationStr,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, act.ID, act.Name, act.SportType, act.DeviceName, act.StartDateLocal, act.LocationStr,
 		act.DistanceM, act.MovingTimeS, act.ElevationM, act.ImageURL, string(imgsJSON),
 		act.EncodedPolyline, digestInt, act.CreatedAt)
 	return err
 }
 
 // ============================================================================
-// OSM Tile Caching (30 Days), Map Rendering & Photo Proxy
+// OSM Tile & Zwift Map Caching (30 Days), Map Rendering & Photo Proxy
 // ============================================================================
 
 func (a *App) pruneExpiredTiles() {
 	cutoff := time.Now().UTC().Add(-tileCacheTTL)
 	_, _ = a.db.Exec(`DELETE FROM tile_cache WHERE fetched_at < ?`, cutoff)
+	_, _ = a.db.Exec(`DELETE FROM zwift_map_cache WHERE fetched_at < ?`, cutoff)
 }
 
 func (a *App) getOSMTile(z, x, y int) (image.Image, error) {
@@ -742,9 +822,69 @@ func (a *App) getOSMTile(z, x, y int) (image.Image, error) {
 	return img, nil
 }
 
+func decodeOverlayImage(raw []byte) (image.Image, error) {
+	if img, err := webp.Decode(bytes.NewReader(raw)); err == nil {
+		return img, nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	return img, err
+}
+
+func (a *App) getZwiftMapImage(spec zwiftMapSpec) (image.Image, error) {
+	var rawBytes []byte
+	var fetchedAt time.Time
+	err := a.db.QueryRow(`SELECT image_data, fetched_at FROM zwift_map_cache WHERE map_name = ?`, spec.Name).
+		Scan(&rawBytes, &fetchedAt)
+	if err == nil && time.Since(fetchedAt) < tileCacheTTL {
+		if img, decErr := decodeOverlayImage(rawBytes); decErr == nil {
+			return img, nil
+		}
+	}
+
+	overlayURL := a.cfg.DreeveURL + spec.overlayPath()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", overlayURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Zwift map %s HTTP %d", spec.Name, resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 20*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+
+	img, err := decodeOverlayImage(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	_, _ = a.db.Exec(`
+		INSERT INTO zwift_map_cache (map_name, image_data, fetched_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(map_name) DO UPDATE SET
+			image_data = excluded.image_data,
+			fetched_at = excluded.fetched_at
+	`, spec.Name, raw, time.Now().UTC())
+
+	return img, nil
+}
+
 // renderMapForPolyline draws the GPS track onto cached OSM tiles, falling back cleanly
-// to a solid white background if any OSM tile fails to load.
-func (a *App) renderMapForPolyline(encoded string) ([]byte, error) {
+// to a solid white background if any OSM tile fails to load. When isZwift is true,
+// the matching Zwift world map image from Dreeve is overlaid on top of the OSM tiles.
+func (a *App) renderMapForPolyline(encoded string, isZwift bool) ([]byte, error) {
 	pts := decodePolyline(encoded)
 	if len(pts) < 2 {
 		return nil, fmt.Errorf("not enough track points")
@@ -827,6 +967,38 @@ func (a *App) renderMapForPolyline(encoded string) ([]byte, error) {
 		for _, pt := range tiles {
 			r := image.Rect(pt.dstX, pt.dstY, pt.dstX+tileSize, pt.dstY+tileSize)
 			draw.Draw(canvas, r, pt.img, image.Point{}, draw.Over)
+		}
+	}
+
+	// 2b. For Zwift activities, overlay the matching Zwift map image on top of the OSM tiles
+	if isZwift {
+		if zMap, ok := findZwiftMapForPoints(pts); ok {
+			overlayImg, err := a.getZwiftMapImage(zMap)
+			if err != nil {
+				log.Printf("Zwift map overlay (%s) error (%v); continuing with OSM tiles", zMap.Name, err)
+			} else {
+				leftPx, topPx := lonLatToWorldPx(zMap.NWLon, zMap.NWLat, zoom)
+				rightPx, bottomPx := lonLatToWorldPx(zMap.SELon, zMap.SELat, zoom)
+				dstLeft := leftPx - originX
+				dstTop := topPx - originY
+				dstRight := rightPx - originX
+				dstBottom := bottomPx - originY
+
+				sb := overlayImg.Bounds()
+				if sb.Dx() > 0 && sb.Dy() > 0 && dstRight > dstLeft && dstBottom > dstTop {
+					scaleX := (dstRight - dstLeft) / float64(sb.Dx())
+					scaleY := (dstBottom - dstTop) / float64(sb.Dy())
+					tx := dstLeft - float64(sb.Min.X)*scaleX
+					ty := dstTop - float64(sb.Min.Y)*scaleY
+					s2d := f64.Aff3{
+						scaleX, 0, tx,
+						0, scaleY, ty,
+					}
+					xdraw.BiLinear.Transform(canvas, s2d, overlayImg, sb, xdraw.Over, nil)
+				}
+			}
+		} else {
+			log.Printf("Zwift activity track starting at (%.5f, %.5f) did not match any known Zwift map bounds", pts[0].Lat, pts[0].Lon)
 		}
 	}
 
@@ -1015,7 +1187,7 @@ func (a *App) handleMapPNG(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pngBytes, err := a.renderMapForPolyline(act.EncodedPolyline)
+	pngBytes, err := a.renderMapForPolyline(act.EncodedPolyline, isZwiftActivity(act.DeviceName))
 	if err != nil {
 		http.Error(w, "Failed to render map", http.StatusInternalServerError)
 		return
@@ -1787,11 +1959,11 @@ func (a *App) getActivity(id string) (StoredActivity, error) {
 	var imgsJSON string
 	var digestInt int
 	err := a.db.QueryRow(`
-		SELECT id, name, sport_type, start_date_local, location_str,
+		SELECT id, name, sport_type, device_name, start_date_local, location_str,
 		       distance_m, moving_time_s, elevation_m, image_url, image_urls_json,
 		       encoded_polyline, digest_sent, created_at
 		FROM activities WHERE id = ?
-	`, id).Scan(&act.ID, &act.Name, &act.SportType, &act.StartDateLocal, &act.LocationStr,
+	`, id).Scan(&act.ID, &act.Name, &act.SportType, &act.DeviceName, &act.StartDateLocal, &act.LocationStr,
 		&act.DistanceM, &act.MovingTimeS, &act.ElevationM, &act.ImageURL, &imgsJSON,
 		&act.EncodedPolyline, &digestInt, &act.CreatedAt)
 	if err != nil {
@@ -1804,7 +1976,7 @@ func (a *App) getActivity(id string) (StoredActivity, error) {
 
 func (a *App) getPendingDigestActivities() ([]StoredActivity, error) {
 	rows, err := a.db.Query(`
-		SELECT id, name, sport_type, start_date_local, location_str,
+		SELECT id, name, sport_type, device_name, start_date_local, location_str,
 		       distance_m, moving_time_s, elevation_m, image_url, image_urls_json,
 		       encoded_polyline, digest_sent, created_at
 		FROM activities WHERE digest_sent = 0
@@ -1819,7 +1991,7 @@ func (a *App) getPendingDigestActivities() ([]StoredActivity, error) {
 
 func (a *App) listRecentActivities(limit int) ([]StoredActivity, error) {
 	rows, err := a.db.Query(`
-		SELECT id, name, sport_type, start_date_local, location_str,
+		SELECT id, name, sport_type, device_name, start_date_local, location_str,
 		       distance_m, moving_time_s, elevation_m, image_url, image_urls_json,
 		       encoded_polyline, digest_sent, created_at
 		FROM activities
@@ -1839,7 +2011,7 @@ func scanActivities(rows *sql.Rows) ([]StoredActivity, error) {
 		var act StoredActivity
 		var imgsJSON string
 		var digestInt int
-		if err := rows.Scan(&act.ID, &act.Name, &act.SportType, &act.StartDateLocal, &act.LocationStr,
+		if err := rows.Scan(&act.ID, &act.Name, &act.SportType, &act.DeviceName, &act.StartDateLocal, &act.LocationStr,
 			&act.DistanceM, &act.MovingTimeS, &act.ElevationM, &act.ImageURL, &imgsJSON,
 			&act.EncodedPolyline, &digestInt, &act.CreatedAt); err == nil {
 			act.DigestSent = digestInt == 1
