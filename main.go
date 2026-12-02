@@ -881,9 +881,9 @@ func (a *App) getZwiftMapImage(spec zwiftMapSpec) (image.Image, error) {
 	return img, nil
 }
 
-// renderMapForPolyline draws the GPS track onto cached OSM tiles, falling back cleanly
-// to a solid white background if any OSM tile fails to load. When isZwift is true,
-// the matching Zwift world map image from Dreeve is overlaid on top of the OSM tiles.
+// renderMapForPolyline draws the GPS track onto either a Zwift world map (for Zwift
+// activities, exclusively without OSM tiles) or cached OSM tiles, falling back cleanly
+// to a solid white background if the map imagery fails to load.
 func (a *App) renderMapForPolyline(encoded string, isZwift bool) ([]byte, error) {
 	pts := decodePolyline(encoded)
 	if len(pts) < 2 {
@@ -907,6 +907,161 @@ func (a *App) renderMapForPolyline(encoded string, isZwift bool) ([]byte, error)
 		}
 	}
 
+	// 1. Start with a solid white canvas (fallback if tiles or Zwift map fail)
+	canvas := image.NewRGBA(image.Rect(0, 0, mapWidth, mapHeight))
+	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: color.RGBA{255, 255, 255, 255}}, image.Point{}, draw.Src)
+
+	// 2. Render either the Zwift map exclusively or OSM tiles
+	var scale, originX, originY float64
+	if isZwift {
+		scale, originX, originY = a.renderZwiftBackground(canvas, pts, minLat, maxLat, minLon, maxLon)
+	} else {
+		scale, originX, originY = a.renderOSMBackground(canvas, minLat, maxLat, minLon, maxLon)
+	}
+
+	// 3. Convert GPS coordinates to canvas pixels
+	type pxPt struct{ x, y float64 }
+	pxPts := make([]pxPt, len(pts))
+	for i, p := range pts {
+		mx, my := lonLatToMercator(p.Lon, p.Lat)
+		pxPts[i] = pxPt{x: mx*scale - originX, y: my*scale - originY}
+	}
+
+	// 4. Draw white casing halo first, then orange GPS track (#ea580c)
+	whiteHalo := color.RGBA{255, 255, 255, 235}
+	routeOrange := color.RGBA{234, 88, 12, 255}
+	for i := 1; i < len(pxPts); i++ {
+		drawThickSegment(canvas, pxPts[i-1].x, pxPts[i-1].y, pxPts[i].x, pxPts[i].y, 4.0, whiteHalo)
+	}
+	for i := 1; i < len(pxPts); i++ {
+		drawThickSegment(canvas, pxPts[i-1].x, pxPts[i-1].y, pxPts[i].x, pxPts[i].y, 2.5, routeOrange)
+	}
+
+	// 5. Draw Start (green) and End (red) markers
+	startPt := pxPts[0]
+	endPt := pxPts[len(pxPts)-1]
+	drawFilledCircle(canvas, startPt.x, startPt.y, 6.5, color.RGBA{255, 255, 255, 255})
+	drawFilledCircle(canvas, startPt.x, startPt.y, 4.5, color.RGBA{22, 163, 74, 255})
+	drawFilledCircle(canvas, endPt.x, endPt.y, 6.5, color.RGBA{255, 255, 255, 255})
+	drawFilledCircle(canvas, endPt.x, endPt.y, 4.5, color.RGBA{220, 38, 38, 255})
+
+	var out bytes.Buffer
+	if err := png.Encode(&out, canvas); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// renderZwiftBackground draws the matching Zwift map exclusively onto canvas,
+// zooming in around the activity center if necessary so the Zwift map covers the entire frame.
+func (a *App) renderZwiftBackground(canvas *image.RGBA, pts []LatLon, minLat, maxLat, minLon, maxLon float64) (scale, originX, originY float64) {
+	actMinX, actMinY := lonLatToMercator(minLon, maxLat)
+	actMaxX, actMaxY := lonLatToMercator(maxLon, minLat)
+	centerX := (actMinX + actMaxX) / 2.0
+	centerY := (actMinY + actMaxY) / 2.0
+
+	// Baseline continuous scale that fits the track within the padded canvas (capped at zoom 16)
+	availW := float64(mapWidth - 2*mapPadding)
+	availH := float64(mapHeight - 2*mapPadding)
+	scale = float64(int(tileSize) << 16)
+	if dx := actMaxX - actMinX; dx > 0 {
+		if s := availW / dx; s < scale {
+			scale = s
+		}
+	}
+	if dy := actMaxY - actMinY; dy > 0 {
+		if s := availH / dy; s < scale {
+			scale = s
+		}
+	}
+
+	originX = centerX*scale - float64(mapWidth)/2.0
+	originY = centerY*scale - float64(mapHeight)/2.0
+
+	zMap, ok := findZwiftMapForPoints(pts)
+	if !ok {
+		log.Printf("Zwift activity track starting at (%.5f, %.5f) did not match any known Zwift map bounds; falling back to white background", pts[0].Lat, pts[0].Lon)
+		return scale, originX, originY
+	}
+
+	overlayImg, err := a.getZwiftMapImage(zMap)
+	if err != nil {
+		log.Printf("Zwift map (%s) error (%v); falling back to white background", zMap.Name, err)
+		return scale, originX, originY
+	}
+
+	mapMinX, mapMinY := lonLatToMercator(zMap.NWLon, zMap.NWLat)
+	mapMaxX, mapMaxY := lonLatToMercator(zMap.SELon, zMap.SELat)
+
+	// 1px safety margin avoids bilinear resampling artifacts along the frame edges.
+	const edgeMargin = 1.0
+	halfW := float64(mapWidth)/2.0 + edgeMargin
+	halfH := float64(mapHeight)/2.0 + edgeMargin
+
+	minDistX := math.Min(centerX-mapMinX, mapMaxX-centerX)
+	minDistY := math.Min(centerY-mapMinY, mapMaxY-centerY)
+
+	if minDistX > 1e-9 && minDistY > 1e-9 {
+		coverScale := math.Max(halfW/minDistX, halfH/minDistY)
+		if scale < coverScale {
+			scale = coverScale
+		}
+		originX = centerX*scale - float64(mapWidth)/2.0
+		originY = centerY*scale - float64(mapHeight)/2.0
+	} else {
+		// Degenerate case: activity center lies on or outside the Zwift map bounds.
+		// Ensure the map fills the frame and clamp the viewport inside the map bounds.
+		mapSpanX := mapMaxX - mapMinX
+		mapSpanY := mapMaxY - mapMinY
+		if mapSpanX > 0 && mapSpanY > 0 {
+			minCoverScale := math.Max((float64(mapWidth)+2*edgeMargin)/mapSpanX, (float64(mapHeight)+2*edgeMargin)/mapSpanY)
+			if scale < minCoverScale {
+				scale = minCoverScale
+			}
+			originX = centerX*scale - float64(mapWidth)/2.0
+			originY = centerY*scale - float64(mapHeight)/2.0
+
+			minOriginX := mapMinX*scale + edgeMargin
+			maxOriginX := mapMaxX*scale - float64(mapWidth) - edgeMargin
+			if originX < minOriginX {
+				originX = minOriginX
+			} else if originX > maxOriginX {
+				originX = maxOriginX
+			}
+
+			minOriginY := mapMinY*scale + edgeMargin
+			maxOriginY := mapMaxY*scale - float64(mapHeight) - edgeMargin
+			if originY < minOriginY {
+				originY = minOriginY
+			} else if originY > maxOriginY {
+				originY = maxOriginY
+			}
+		}
+	}
+
+	dstLeft := mapMinX*scale - originX
+	dstTop := mapMinY*scale - originY
+	dstRight := mapMaxX*scale - originX
+	dstBottom := mapMaxY*scale - originY
+
+	sb := overlayImg.Bounds()
+	if sb.Dx() > 0 && sb.Dy() > 0 && dstRight > dstLeft && dstBottom > dstTop {
+		scaleX := (dstRight - dstLeft) / float64(sb.Dx())
+		scaleY := (dstBottom - dstTop) / float64(sb.Dy())
+		tx := dstLeft - float64(sb.Min.X)*scaleX
+		ty := dstTop - float64(sb.Min.Y)*scaleY
+		s2d := f64.Aff3{
+			scaleX, 0, tx,
+			0, scaleY, ty,
+		}
+		xdraw.BiLinear.Transform(canvas, s2d, overlayImg, sb, xdraw.Over, nil)
+	}
+
+	return scale, originX, originY
+}
+
+// renderOSMBackground fetches and composites cached OSM tiles for non-Zwift activities.
+func (a *App) renderOSMBackground(canvas *image.RGBA, minLat, maxLat, minLon, maxLon float64) (scale, originX, originY float64) {
 	// Pick highest zoom (16 down to 1) that fits the track within the padded canvas
 	zoom := 14
 	for z := 16; z >= 1; z-- {
@@ -923,14 +1078,11 @@ func (a *App) renderMapForPolyline(encoded string, isZwift bool) ([]byte, error)
 	xMaxPx, yMaxPx := lonLatToWorldPx(maxLon, minLat, zoom)
 	centerX := (xMinPx + xMaxPx) / 2.0
 	centerY := (yMinPx + yMaxPx) / 2.0
-	originX := centerX - float64(mapWidth)/2.0
-	originY := centerY - float64(mapHeight)/2.0
+	originX = centerX - float64(mapWidth)/2.0
+	originY = centerY - float64(mapHeight)/2.0
+	scale = float64(int(tileSize) << zoom)
 
-	// 1. Start with a solid white canvas (serves as the fallback if tiles fail)
-	canvas := image.NewRGBA(image.Rect(0, 0, mapWidth, mapHeight))
-	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: color.RGBA{255, 255, 255, 255}}, image.Point{}, draw.Src)
-
-	// 2. Fetch all required OSM tiles; only composite if all tiles succeed
+	// Fetch all required OSM tiles; only composite if all tiles succeed
 	minTileX := int(math.Floor(originX / tileSize))
 	maxTileX := int(math.Floor((originX + float64(mapWidth) - 1) / tileSize))
 	minTileY := int(math.Floor(originY / tileSize))
@@ -970,72 +1122,16 @@ func (a *App) renderMapForPolyline(encoded string, isZwift bool) ([]byte, error)
 		}
 	}
 
-	// 2b. For Zwift activities, overlay the matching Zwift map image on top of the OSM tiles
-	if isZwift {
-		if zMap, ok := findZwiftMapForPoints(pts); ok {
-			overlayImg, err := a.getZwiftMapImage(zMap)
-			if err != nil {
-				log.Printf("Zwift map overlay (%s) error (%v); continuing with OSM tiles", zMap.Name, err)
-			} else {
-				leftPx, topPx := lonLatToWorldPx(zMap.NWLon, zMap.NWLat, zoom)
-				rightPx, bottomPx := lonLatToWorldPx(zMap.SELon, zMap.SELat, zoom)
-				dstLeft := leftPx - originX
-				dstTop := topPx - originY
-				dstRight := rightPx - originX
-				dstBottom := bottomPx - originY
-
-				sb := overlayImg.Bounds()
-				if sb.Dx() > 0 && sb.Dy() > 0 && dstRight > dstLeft && dstBottom > dstTop {
-					scaleX := (dstRight - dstLeft) / float64(sb.Dx())
-					scaleY := (dstBottom - dstTop) / float64(sb.Dy())
-					tx := dstLeft - float64(sb.Min.X)*scaleX
-					ty := dstTop - float64(sb.Min.Y)*scaleY
-					s2d := f64.Aff3{
-						scaleX, 0, tx,
-						0, scaleY, ty,
-					}
-					xdraw.BiLinear.Transform(canvas, s2d, overlayImg, sb, xdraw.Over, nil)
-				}
-			}
-		} else {
-			log.Printf("Zwift activity track starting at (%.5f, %.5f) did not match any known Zwift map bounds", pts[0].Lat, pts[0].Lon)
-		}
-	}
-
-	// 3. Convert GPS coordinates to canvas pixels
-	type pxPt struct{ x, y float64 }
-	pxPts := make([]pxPt, len(pts))
-	for i, p := range pts {
-		wx, wy := lonLatToWorldPx(p.Lon, p.Lat, zoom)
-		pxPts[i] = pxPt{x: wx - originX, y: wy - originY}
-	}
-
-	// 4. Draw white casing halo first, then orange GPS track (#ea580c)
-	whiteHalo := color.RGBA{255, 255, 255, 235}
-	routeOrange := color.RGBA{234, 88, 12, 255}
-	for i := 1; i < len(pxPts); i++ {
-		drawThickSegment(canvas, pxPts[i-1].x, pxPts[i-1].y, pxPts[i].x, pxPts[i].y, 4.0, whiteHalo)
-	}
-	for i := 1; i < len(pxPts); i++ {
-		drawThickSegment(canvas, pxPts[i-1].x, pxPts[i-1].y, pxPts[i].x, pxPts[i].y, 2.5, routeOrange)
-	}
-
-	// 5. Draw Start (green) and End (red) markers
-	startPt := pxPts[0]
-	endPt := pxPts[len(pxPts)-1]
-	drawFilledCircle(canvas, startPt.x, startPt.y, 6.5, color.RGBA{255, 255, 255, 255})
-	drawFilledCircle(canvas, startPt.x, startPt.y, 4.5, color.RGBA{22, 163, 74, 255})
-	drawFilledCircle(canvas, endPt.x, endPt.y, 6.5, color.RGBA{255, 255, 255, 255})
-	drawFilledCircle(canvas, endPt.x, endPt.y, 4.5, color.RGBA{220, 38, 38, 255})
-
-	var out bytes.Buffer
-	if err := png.Encode(&out, canvas); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
+	return scale, originX, originY
 }
 
 func drawThickSegment(img *image.RGBA, x0, y0, x1, y1, radius float64, c color.RGBA) {
+	bounds := img.Bounds()
+	pad := radius + 1
+	if math.Max(x0, x1)+pad < float64(bounds.Min.X) || math.Min(x0, x1)-pad >= float64(bounds.Max.X) ||
+		math.Max(y0, y1)+pad < float64(bounds.Min.Y) || math.Min(y0, y1)-pad >= float64(bounds.Max.Y) {
+		return
+	}
 	dx := x1 - x0
 	dy := y1 - y0
 	dist := math.Hypot(dx, dy)
@@ -1074,17 +1170,22 @@ func drawFilledCircle(img *image.RGBA, cx, cy, radius float64, c color.RGBA) {
 	}
 }
 
-func lonLatToWorldPx(lon, lat float64, zoom int) (float64, float64) {
+func lonLatToMercator(lon, lat float64) (float64, float64) {
 	if lat > 85.0511 {
 		lat = 85.0511
 	} else if lat < -85.0511 {
 		lat = -85.0511
 	}
-	scale := float64(int(tileSize) << zoom)
-	x := (lon + 180.0) / 360.0 * scale
+	x := (lon + 180.0) / 360.0
 	latRad := lat * math.Pi / 180.0
-	y := (1.0 - math.Log(math.Tan(latRad)+1.0/math.Cos(latRad))/math.Pi) / 2.0 * scale
+	y := (1.0 - math.Log(math.Tan(latRad)+1.0/math.Cos(latRad))/math.Pi) / 2.0
 	return x, y
+}
+
+func lonLatToWorldPx(lon, lat float64, zoom int) (float64, float64) {
+	mx, my := lonLatToMercator(lon, lat)
+	scale := float64(int(tileSize) << zoom)
+	return mx * scale, my * scale
 }
 
 func downsamplePoints(pts []LatLon, maxPts int) []LatLon {
